@@ -56,6 +56,47 @@ test("binary upload sends original bytes, not a text preview or a source-device 
   }
 });
 
+test("binary upload rejects oversized metadata before reading bytes or invoking native storage", async () => {
+  let reads = 0;
+  let writes = 0;
+  globalThis.__projectBinaryApi = {
+    addProjectBinaryFile: async () => { writes++; return { status: "attached" }; },
+  };
+  const fixture = (name, type) => ({
+    name, type, size: 1,
+    arrayBuffer: async () => { reads++; return Uint8Array.of(42).buffer; },
+  });
+  try {
+    await assert.rejects(
+      attachProjectBinaryFile("p", fixture("🚀".repeat(64), "image/png")),
+      /filename.*255 UTF-8 bytes/,
+    );
+    await assert.rejects(
+      attachProjectBinaryFile("p", fixture("valid.bin", "x".repeat(256))),
+      /MIME type/,
+    );
+    await assert.rejects(
+      attachProjectBinaryFile("p", fixture("valid.bin", "image/png\nunsafe")),
+      /MIME type/,
+    );
+    await assert.rejects(
+      attachProjectBinaryFile("p", fixture("  ", "image/png")),
+      /filename/,
+    );
+    assert.equal(reads, 0, "invalid metadata must be rejected before file IO");
+    assert.equal(writes, 0, "invalid metadata must not reach native storage");
+
+    const accepted = await attachProjectBinaryFile(
+      "p", fixture("বাংলা-নথি.bin", "application/octet-stream"),
+    );
+    assert.equal(accepted.status, "attached");
+    assert.equal(reads, 1);
+    assert.equal(writes, 1);
+  } finally {
+    delete globalThis.__projectBinaryApi;
+  }
+});
+
 test("1.5 MB attachment chunk encoding succeeds without spreading a huge argument list", async () => {
   const data = Uint8Array.from({ length: 1_500_000 }, (_, index) => index & 255);
   const calls = [];
@@ -72,6 +113,33 @@ test("1.5 MB attachment chunk encoding succeeds without spreading a huge argumen
       /1\.5 MB/,
     );
     assert.equal(calls.length, 1, "oversized files must be rejected before calling native storage");
+  } finally {
+    delete globalThis.__projectBinaryApi;
+  }
+});
+
+test("malformed upload sizes fail before reading bytes or writing native storage", async () => {
+  let reads = 0;
+  let writes = 0;
+  globalThis.__projectBinaryApi = {
+    addProjectBinaryFile: async () => { writes += 1; return { status: "attached" }; },
+  };
+  try {
+    for (const size of [-1, -0.5, Number.NaN, Infinity, -Infinity, 0.5, "12", null, undefined, 1_500_001]) {
+      const malformed = {
+        name: "invalid.bin",
+        type: "application/octet-stream",
+        size,
+        arrayBuffer: async () => { reads += 1; return new Uint8Array([1]).buffer; },
+      };
+      await assert.rejects(attachProjectBinaryFile("project-a", malformed), /1\.5 MB/);
+    }
+    assert.equal(reads, 0, "invalid size metadata must be rejected before file IO");
+    assert.equal(writes, 0, "invalid size metadata must not reach native storage");
+
+    const empty = await attachProjectBinaryFile("project-a", makeFile("empty.bin", []));
+    assert.equal(empty.status, "attached");
+    assert.equal(writes, 1, "zero-byte attachments remain supported");
   } finally {
     delete globalThis.__projectBinaryApi;
   }
@@ -149,6 +217,27 @@ test("Save copy returns exact scoped bytes with sanitized filename, and rejects 
     });
     await assert.rejects(saveProjectBinaryCopy("owner-project", "file-23"), /size validation/);
     assert.equal(downloads.length, 3);
+
+    // Nonzero unused padding bits are not a canonical encoding, even though
+    // permissive decoders may return the same bytes as the valid spelling.
+    for (const [encoded, size] of [["Zh==", 1], ["Zm9=", 2]]) {
+      globalThis.__projectBinaryApi.readProjectBinaryFile = async () => ({
+        name: "corrupt.bin", mimeType: null, dataBase64: encoded,
+        sizeBytes: size, sha256: "legacy",
+      });
+      await assert.rejects(saveProjectBinaryCopy("owner-project", "file-23"), /noncanonical base64 padding/);
+      assert.equal(downloads.length, 3, "invalid encoding must not start a download");
+    }
+
+    for (const [encoded, expected] of [["Zg==", [102]], ["Zm8=", [102, 111]]]) {
+      globalThis.__projectBinaryApi.readProjectBinaryFile = async () => ({
+        name: "valid.bin", mimeType: null, dataBase64: encoded,
+        sizeBytes: expected.length, sha256: "legacy",
+      });
+      await saveProjectBinaryCopy("owner-project", "file-23");
+      assert.deepEqual([...new Uint8Array(await blobRef.arrayBuffer())], expected);
+    }
+    assert.equal(downloads.length, 5, "canonical encodings remain downloadable");
   } finally {
     dom.window.HTMLAnchorElement.prototype.click = originalClick;
     globalThis.document = originalDocument;
@@ -249,6 +338,52 @@ test("failed binary download DOM setup or click immediately revokes its Blob URL
     globalThis.setTimeout = originalTimer;
     delete globalThis.__projectBinaryApi;
     dom.window.close();
+  }
+});
+
+test("corrupt native download metadata is rejected before any browser download", async () => {
+  const originalDocument = globalThis.document;
+  const originalURL = globalThis.URL;
+  let created = 0;
+  globalThis.document = {
+    createElement() { throw new Error("download must not start"); },
+  };
+  globalThis.URL = {
+    createObjectURL() { created++; throw new Error("download must not start"); },
+  };
+  const base = {
+    name: "নথি.png",
+    mimeType: "image/png",
+    sizeBytes: 1,
+    dataBase64: "AA==",
+  };
+  const invalid = [
+    { ...base, name: null },
+    { ...base, name: 42 },
+    null,
+    { ...base, name: undefined },
+    { ...base, mimeType: { toString() { throw new Error("unsafe getter"); } } },
+    { ...base, mimeType: "image/png\nX-Evil: true" },
+    { ...base, mimeType: "x".repeat(256) },
+    { ...base, mimeType: undefined },
+    { ...base, dataBase64: null },
+    { ...base, dataBase64: 123 },
+  ];
+  try {
+    for (const record of invalid) {
+      globalThis.__projectBinaryApi = {
+        readProjectBinaryFile: async () => record,
+      };
+      await assert.rejects(
+        saveProjectBinaryCopy("project", "file"),
+        /invalid metadata/,
+      );
+    }
+    assert.equal(created, 0);
+  } finally {
+    globalThis.document = originalDocument;
+    globalThis.URL = originalURL;
+    delete globalThis.__projectBinaryApi;
   }
 });
 
